@@ -1,0 +1,165 @@
+-- Better Alignment Mod (BetterAlign) 1.0 for Astroneer 1.47.12.0
+-- Flatten mode + Alignment Mod => tangent-plane-per-frame (spherical shell).
+-- Toast (native game UI) shows current state once when you start flattening or press F8.
+-- Hotkey: F8 toggles the mod on/off (default ON).
+
+local DLL = "__DLL_PATH__"
+
+-- Build target: Astroneer 1.47.12.0. No version gate: small game updates will not disable the mod.
+-- Safety comes from the native side, which verifies the hook target's code before patching.
+local BUILT_FOR = "1.47.12.0"
+local gameDir = DLL:match("^(.*)/Astro/Binaries/Win64/")
+if gameDir then
+    local vf = io.open(gameDir .. "/build.version", "r")
+    if vf then
+        local vtxt = vf:read("*a")
+        vf:close()
+        if vtxt and not vtxt:find(BUILT_FOR, 1, true) then
+            print("[BetterAlign] note: game version differs from " .. BUILT_FOR .. "; trying anyway\n")
+        end
+    end
+end
+
+if not (package and package.loadlib) then
+    print("[BetterAlign] package.loadlib unavailable; mod inactive\n")
+    return
+end
+
+local fn = {}
+local function loadfn(name)
+    local f, e = package.loadlib(DLL, name)
+    if type(f) ~= "function" then
+        print("[BetterAlign] loadlib failed for " .. name .. ": " .. tostring(e) .. "\n")
+        return
+    end
+    fn[name] = f
+end
+
+for _, nm in ipairs({ "cmd_arm", "cmd_disarm", "cmd_reset_lock", "cmd_enable", "cmd_disable", "cmd_set_tool_addr" }) do
+    loadfn(nm)
+end
+if not (fn.cmd_arm and fn.cmd_disarm and fn.cmd_reset_lock and fn.cmd_enable and fn.cmd_disable and fn.cmd_set_tool_addr) then
+    print("[BetterAlign] native helper missing; mod inactive\n")
+    return
+end
+
+local function findTool()
+    local tools = FindAllOf("DeformTool")
+    if not tools then return nil end
+    for i = 1, #tools do
+        local ok, br = pcall(function() return tools[i].TerrainBrush end)
+        if ok and br ~= nil then return tools[i] end
+    end
+    return nil
+end
+
+local function call(name)
+    local f = fn[name]
+    if not f then return end
+    pcall(function() f() end)
+end
+
+local function getAlignmentFlag()
+    local t = findTool()
+    if not t then return nil end
+    local ok1, ras = pcall(function() return t.RepAugmentState end)
+    if not ok1 or not ras then return nil end
+    local ok2, v = pcall(function() return ras.AugmentedFixedAlignment end)
+    if ok2 then return v end
+    return nil
+end
+
+local function showToast(text)
+    pcall(function()
+        local pc = FindFirstOf("PlayerController")
+        if not pc then return end
+        local st = StaticFindObject("/Script/Astro.Default__AstroNotificationStatics")
+        if not st then st = FindObject("/Script/Astro.Default__AstroNotificationStatics") end
+        if not st then return end
+        local db = StaticFindObject("/Game/Globals/AstroNotificationDatabase.AstroNotificationDatabase")
+        if not db then return end
+        local toast = db.MuseumMilestoneCompleteToastData
+        if not toast then return end
+        local tex = StaticFindObject("/Game/UI/Textures/Icons/Modules-Components/ui_icon_comp_beacon.ui_icon_comp_beacon")
+        local okT, oldTitle = pcall(function() return toast.ToastTitle end)
+        local okX, oldText = pcall(function() return toast.ToastText end)
+        local okB, oldBadge = pcall(function() return toast.ResourceObjectBadge end)
+        toast.ToastTitle = FText("")
+        toast.ToastText = FText("“自动找平”" .. text)
+        if tex then toast.ResourceObjectBadge = tex end
+        st:PresentBiomeToastNotification(pc, toast)
+        if okT then pcall(function() toast.ToastTitle = oldTitle end) end
+        if okX then pcall(function() toast.ToastText = oldText end) end
+        if okB then pcall(function() toast.ResourceObjectBadge = oldBadge end) end
+    end)
+end
+
+local toggleOn = true
+local lastToastTime = -100
+
+local function toastState(force)
+    local now = os.time()
+    if not force and (now - lastToastTime) < 2 then return end
+    lastToastTime = now
+    local flag = getAlignmentFlag()
+    if flag ~= true then return end
+    local on = (toggleOn == true)
+    showToast(on and "开启" or "关闭")
+end
+
+local MODDIR = DLL:match("^(.*)/dlls/BetterAlign%.dll$") or ""
+local ADDRFILE = MODDIR .. "/tool_addr.txt"
+
+local function sendToolAddr()
+    local t = findTool()
+    if not t then return end
+    local ok, addr = pcall(function() return t:GetAddress() end)
+    if ok and type(addr) == "number" and addr > 0 then
+        local f = io.open(ADDRFILE, "w")
+        if f then
+            f:write(string.format("%x\n", addr))
+            f:close()
+        end
+        call("cmd_set_tool_addr")
+    end
+end
+
+RegisterHook("/Script/Astro.DeformTool:ServerBeginDeforming", function(self)
+    call("cmd_arm")
+    call("cmd_reset_lock")
+    sendToolAddr()
+    toastState(false)
+end)
+RegisterHook("/Script/Astro.DeformTool:ServerEndDeforming", function(self)
+    call("cmd_disarm")
+end)
+
+pcall(function()
+    RegisterKeyBind(Key.F8, function()
+        toggleOn = not toggleOn
+        print("[BetterAlign] toggle: " .. (toggleOn and "ON" or "OFF") .. "\n")
+        local flag = getAlignmentFlag()
+        if flag == true then
+            lastToastTime = -100
+            toastState(true)
+        end
+    end)
+end)
+
+local applied = nil
+local function updateSwitch()
+    local flag = getAlignmentFlag()
+    local want = (toggleOn == true and flag == true)
+    if applied ~= want then
+        applied = want
+        call(want and "cmd_enable" or "cmd_disable")
+        print("[BetterAlign] " .. (want and "ON" or "OFF") .. "\n")
+    end
+end
+
+local function fastTick()
+    pcall(updateSwitch)
+    ExecuteWithDelay(400, fastTick)
+end
+
+ExecuteWithDelay(3000, fastTick)
